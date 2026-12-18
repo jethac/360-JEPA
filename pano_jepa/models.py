@@ -1,26 +1,67 @@
+import copy
 from pathlib import Path
 
 import torch
 from torch import nn
 
 
+DINOV3_PRESETS = {
+    "vit_small": dict(
+        hidden_size=384,
+        intermediate_size=1536,
+        num_hidden_layers=12,
+        num_attention_heads=6,
+    ),
+    "vit_base": dict(
+        hidden_size=768,
+        intermediate_size=3072,
+        num_hidden_layers=12,
+        num_attention_heads=12,
+    ),
+    "vit_large": dict(
+        hidden_size=1024,
+        intermediate_size=4096,
+        num_hidden_layers=24,
+        num_attention_heads=16,
+    ),
+    "vit_7b": dict(
+        hidden_size=4096,
+        intermediate_size=8192,
+        num_hidden_layers=40,
+        num_attention_heads=32,
+        use_gated_mlp=True,
+    ),
+}
+
+
 class Dino(nn.Module):
-    def __init__(self, folder):
+    def __init__(self, folder=None, size="vit_large", vit_config=None):
         super().__init__()
         from transformers import DINOv3ViTConfig, DINOv3ViTModel
 
         if folder is None:
-            config = DINOv3ViTConfig(
-                hidden_size=1024, intermediate_size=4096, num_hidden_layers=24,
-                num_attention_heads=16, patch_size=16, num_register_tokens=4,
-                layer_norm_eps=1e-5, rope_theta=100.0, pos_embed_rescale=2.0,
-                key_bias=False, query_bias=True, value_bias=True,
-                use_gated_mlp=False, layerscale_value=1.0,
+            if size not in DINOV3_PRESETS:
+                raise ValueError(f"Unknown DINOv3 size '{size}'; expected one of {tuple(DINOV3_PRESETS)}")
+            cfg_kwargs = dict(
+                patch_size=16,
+                num_register_tokens=4,
+                layer_norm_eps=1e-5,
+                rope_theta=100.0,
+                pos_embed_rescale=2.0,
+                key_bias=False,
+                query_bias=True,
+                value_bias=True,
+                use_gated_mlp=False,
+                layerscale_value=1.0,
             )
-            self.body = DINOv3ViTModel(config)
+            cfg_kwargs.update(DINOV3_PRESETS[size])
+            if vit_config:
+                cfg_kwargs.update(vit_config)
+            self.body = DINOv3ViTModel(DINOv3ViTConfig(**cfg_kwargs))
         else:
             self.body = DINOv3ViTModel.from_pretrained(folder, local_files_only=True)
         self.prefix = 1 + self.body.config.num_register_tokens
+        self.embed_dim = self.body.config.hidden_size
 
     def forward(self, x, masks=None):
         x = x.squeeze(2)
@@ -61,21 +102,46 @@ def save_weights(path, state):
     tmp.replace(p)
 
 
-def encoder(config, checkpoint=None):
+def model_embed_dim(model):
+    if hasattr(model, "embed_dim"):
+        return int(model.embed_dim)
+    if hasattr(model, "body") and hasattr(model.body, "config"):
+        return int(model.body.config.hidden_size)
+    raise ValueError("Cannot infer embedding dimension from encoder")
+
+
+def _infer_dino_size(width):
+    for name, spec in DINOV3_PRESETS.items():
+        if spec["hidden_size"] == width:
+            return name
+    return "vit_large"
+
+
+def _build_encoder(
+    backbone,
+    dino_dir=None,
+    vjepa_path=None,
+    size="vit_large",
+    vit_config=None,
+    checkpoint=None,
+):
     ckpt_path = Path(checkpoint) if checkpoint is not None else None
-    if config["backbone"] == "dinov3":
+    if backbone == "dinov3":
         if ckpt_path is not None and ckpt_path.is_dir():
             return Dino(ckpt_path)
-        model = Dino(None if checkpoint else config.get("dino_dir"))
-    elif config["backbone"] == "vjepa":
-        from src.hub.backbones import _clean_backbone_key, vjepa2_1_vit_large_384
+        model = Dino(
+            None if checkpoint else dino_dir,
+            size=size,
+            vit_config=vit_config,
+        )
+    elif backbone == "vjepa":
+        from src.hub.backbones import _clean_backbone_key as clean_key
+        from src.hub.backbones import vjepa2_1_vit_large_384
 
-        model, predictor = vjepa2_1_vit_large_384(pretrained=False)
-        del predictor
+        model, predictor_unused = vjepa2_1_vit_large_384(pretrained=False)
+        del predictor_unused
         if checkpoint is None:
-            model.load_state_dict(
-                _clean_backbone_key(weights(config["vjepa"])["ema_encoder"])
-            )
+            model.load_state_dict(clean_key(weights(vjepa_path)["ema_encoder"]))
     else:
         raise ValueError("Expected dinov3 or vjepa")
     if checkpoint:
@@ -84,13 +150,67 @@ def encoder(config, checkpoint=None):
             k.replace("body.model.layer.", "body.layer."): v for k, v in state.items()
         }
         if (
-            config["backbone"] == "dinov3"
+            backbone == "dinov3"
             and any(k.startswith("embeddings.") for k in cleaned)
             and not any(k.startswith("body.") for k in cleaned)
         ):
             cleaned = {f"body.{k}": v for k, v in cleaned.items()}
         model.load_state_dict(cleaned)
     return model
+
+
+def encoder(config, checkpoint=None):
+    backbone = config.get("student_backbone", config["backbone"])
+    dino_dir = config.get("student_dino_dir", config.get("dino_dir"))
+    vit_config = config.get("student_vit_config")
+    size = config.get("student_size")
+    if size is None:
+        width = config.get("student_embed_dim", config.get("student_width"))
+        size = _infer_dino_size(width) if width is not None else "vit_large"
+    return _build_encoder(
+        backbone=backbone,
+        dino_dir=dino_dir,
+        vjepa_path=config.get("vjepa"),
+        size=size,
+        vit_config=vit_config,
+        checkpoint=checkpoint,
+    )
+
+
+def teacher_encoder(config, student=None):
+    distinct_keys = (
+        "teacher_backbone",
+        "teacher_dino_dir",
+        "teacher_size",
+        "teacher_width",
+        "teacher_embed_dim",
+        "teacher_vit_config",
+        "teacher_vjepa",
+    )
+    has_distinct_teacher = any(k in config for k in distinct_keys)
+    if not has_distinct_teacher and student is not None:
+        return copy.deepcopy(student).requires_grad_(False).eval(), False
+
+    backbone = config.get("teacher_backbone", config["backbone"])
+    dino_dir = config.get("teacher_dino_dir", config.get("dino_dir"))
+    vit_config = config.get("teacher_vit_config")
+    size = config.get("teacher_size")
+    if size is None:
+        width = config.get("teacher_embed_dim", config.get("teacher_width"))
+        size = _infer_dino_size(width) if width is not None else "vit_large"
+    if vit_config is None and config.get("teacher_width") is not None:
+        tw = int(config["teacher_width"])
+        if DINOV3_PRESETS[size]["hidden_size"] != tw:
+            vit_config = {"hidden_size": tw}
+    teacher = _build_encoder(
+        backbone=backbone,
+        dino_dir=dino_dir,
+        vjepa_path=config.get("teacher_vjepa", config.get("vjepa")),
+        size=size,
+        vit_config=vit_config,
+        checkpoint=None,
+    )
+    return teacher.requires_grad_(False).eval(), True
 
 
 def _clean_backbone_key(state_dict):
@@ -174,9 +294,33 @@ def _build_predictor(
     )
 
 
-def predictor(config):
-    embed_dim = config.get("student_embed_dim", config.get("embed_dim", 1024))
-    teacher_embed_dim = config.get("teacher_embed_dim", config.get("teacher_width", embed_dim))
+def predictor(config, student_embed_dim=None, teacher_embed_dim=None):
+    if student_embed_dim is None:
+        student_size = config.get("student_size")
+        default_student_dim = (
+            DINOV3_PRESETS[student_size]["hidden_size"]
+            if student_size in DINOV3_PRESETS
+            else 1024
+        )
+        embed_dim = config.get(
+            "student_embed_dim", config.get("embed_dim", default_student_dim)
+        )
+    else:
+        embed_dim = int(student_embed_dim)
+
+    if teacher_embed_dim is None:
+        teacher_size = config.get("teacher_size")
+        default_teacher_dim = (
+            DINOV3_PRESETS[teacher_size]["hidden_size"]
+            if teacher_size in DINOV3_PRESETS
+            else embed_dim
+        )
+        teacher_dim = config.get(
+            "teacher_embed_dim", config.get("teacher_width", default_teacher_dim)
+        )
+    else:
+        teacher_dim = int(teacher_embed_dim)
+
     predictor_embed_dim = config.get("predictor_embed_dim", 384)
     depth = config.get("predictor_depth", 12)
     num_heads = config.get("predictor_heads", 12)
@@ -184,7 +328,7 @@ def predictor(config):
 
     net = _build_predictor(
         embed_dim=embed_dim,
-        teacher_embed_dim=teacher_embed_dim,
+        teacher_embed_dim=teacher_dim,
         predictor_embed_dim=predictor_embed_dim,
         depth=depth,
         num_heads=num_heads,

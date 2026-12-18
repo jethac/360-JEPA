@@ -1,0 +1,14 @@
+backbone: vjepa
+vjepa: weights/vjepa2_1_vitl_dist_vitG_384.pt
+objective: continuous_l1
+target_frame: cross
+microbatch: 4
+grad_accum: 8
+seed: 42
+mask_seed: 420
+rotation_seed: 1234
+encoder_lr: 0.00002
+predictor_lr: 0.0001
+weight_decay: 0.04
+ema: 0.996
+context_weight: 0.5

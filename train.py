@@ -121,7 +121,7 @@ def main():
     if grad_accum % world != 0:
         raise ValueError(f"grad_accum ({grad_accum}) must be divisible by world size ({world})")
     batch = microbatch * grad_accum
-    width = 1024
+    ema = float(cfg.get("ema", 0.996))
 
     torch.manual_seed(cfg["seed"])
     torch.set_num_threads(2)
@@ -156,8 +156,16 @@ def main():
         raise FileExistsError("Completed run. Choose a new output directory.")
 
     student = models.encoder(cfg).to(device).train()
-    teacher = copy.deepcopy(student).requires_grad_(False).eval()
-    predictor = models.predictor(cfg).to(device)
+    teacher, distinct_teacher = models.teacher_encoder(cfg, student=student)
+    teacher = teacher.to(device).requires_grad_(False).eval()
+    student_width = models.model_embed_dim(student)
+    teacher_width = models.model_embed_dim(teacher)
+    update_teacher_ema = (not distinct_teacher) and (ema < 1.0)
+    predictor = models.predictor(
+        cfg,
+        student_embed_dim=student_width,
+        teacher_embed_dim=teacher_width,
+    ).to(device)
     if distributed:
         ddp_kwargs = dict(
             broadcast_buffers=False,
@@ -175,7 +183,7 @@ def main():
     aux = torch.nn.ModuleDict().to(device)
     if use_ibot:
         aux["prototypes"] = torch.nn.Sequential(
-            torch.nn.Linear(width, 2048),
+            torch.nn.Linear(teacher_width, 2048),
             torch.nn.GELU(),
             torch.nn.Linear(2048, cfg["prototypes"]),
         ).to(device)
@@ -215,10 +223,11 @@ def main():
         state["rgen"][1] = state["rgen"][1].numpy().astype(np.uint32)
         for model, key in [
             (student, "student"),
-            (teacher, "teacher"),
             (predictor, "predictor"),
         ]:
             model.load_state_dict(state[key])
+        if state.get("teacher") is not None:
+            teacher.load_state_dict(state["teacher"])
         aux.load_state_dict(state["aux"])
         if use_ibot:
             target_head.load_state_dict(state["target_head"])
@@ -273,7 +282,7 @@ def main():
         ):
             sl = slice(virtual_rank * microbatch, (virtual_rank + 1) * microbatch)
             mat = torch.tensor(matrices[sl], device=device, dtype=torch.float32)
-            gh, gw = 24, 48
+            gh, gw = hi.shape[-2] // 16, hi.shape[-1] // 16
             hidden = hid[sl]
             x = warp(normalize(lo.to(device))[:, :, 0], pixels, mat)[:, :, None]
             indices_for_logits = torch.cat([hidden, vis[sl]], dim=1)
@@ -308,13 +317,13 @@ def main():
                 del grid, logits, aligned
             else:
                 field = (
-                    F.layer_norm(tokens.float(), (width,))
+                    F.layer_norm(tokens.float(), (teacher_width,))
                     .transpose(1, 2)
-                    .reshape(microbatch, width, gh, gw)
+                    .reshape(microbatch, teacher_width, gh, gw)
                 )
                 aligned = warp(field, patches, transform).flatten(2).transpose(1, 2)
-                targets = F.layer_norm(aligned, (width,)).gather(
-                    1, indices_for_logits[:, :, None].expand(-1, -1, width)
+                targets = F.layer_norm(aligned, (teacher_width,)).gather(
+                    1, indices_for_logits[:, :, None].expand(-1, -1, teacher_width)
                 )
             with amp_context():
                 features = enc(x, masks=[vis[sl]])
@@ -351,16 +360,17 @@ def main():
         grad = torch.nn.utils.clip_grad_norm_(active, 1, error_if_nonfinite=True)
         opt.step()
         opt.zero_grad(set_to_none=True)
-        with torch.no_grad():
-            torch._foreach_lerp_(
-                list(teacher.parameters()), list(student.parameters()), 1 - cfg["ema"]
-            )
-        if use_ibot:
+        if update_teacher_ema:
+            with torch.no_grad():
+                torch._foreach_lerp_(
+                    list(teacher.parameters()), list(student.parameters()), 1 - ema
+                )
+        if use_ibot and ema < 1.0:
             with torch.no_grad():
                 torch._foreach_lerp_(
                     list(target_head.parameters()),
                     list(aux["prototypes"].parameters()),
-                    1 - cfg["ema"],
+                    1 - ema,
                 )
         if step == 1 or step % 32 == 0 or step == steps:
             avg = update_loss.clone()
@@ -413,7 +423,9 @@ def main():
                             "center": center if use_ibot else None,
                             "step": step,
                             "student": student.state_dict(),
-                            "teacher": teacher.state_dict(),
+                            "teacher": teacher.state_dict()
+                            if update_teacher_ema
+                            else None,
                             "predictor": predictor.state_dict(),
                             "opt": opt.state_dict(),
                             "mgen": mgen.get_state(),
