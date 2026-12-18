@@ -74,7 +74,12 @@ class Dino(nn.Module):
         )
         hidden = torch.cat((tokens[:, : self.prefix], patches), dim=1)
         rope = tuple(v[ids].unsqueeze(1) for v in self.body.rope_embeddings(x))
-        for layer in self.body.layer:
+        layers = (
+            self.body.layer
+            if hasattr(self.body, "layer")
+            else self.body.model.layer
+        )
+        for layer in layers:
             hidden = layer(hidden, position_embeddings=rope)
         return self.body.norm(hidden)[:, self.prefix :]
 
@@ -146,15 +151,26 @@ def _build_encoder(
         raise ValueError("Expected dinov3 or vjepa")
     if checkpoint:
         state = weights(checkpoint)
-        cleaned = {
-            k.replace("body.model.layer.", "body.layer."): v for k, v in state.items()
-        }
-        if (
-            backbone == "dinov3"
-            and any(k.startswith("embeddings.") for k in cleaned)
-            and not any(k.startswith("body.") for k in cleaned)
-        ):
-            cleaned = {f"body.{k}": v for k, v in cleaned.items()}
+        cleaned = dict(state)
+        if backbone == "dinov3":
+            if (
+                any(k.startswith("embeddings.") for k in cleaned)
+                and not any(k.startswith("body.") for k in cleaned)
+            ):
+                cleaned = {f"body.{k}": v for k, v in cleaned.items()}
+            has_nested_model = hasattr(model.body, "model") and hasattr(
+                model.body.model, "layer"
+            )
+            if has_nested_model:
+                cleaned = {
+                    k.replace("body.layer.", "body.model.layer."): v
+                    for k, v in cleaned.items()
+                }
+            else:
+                cleaned = {
+                    k.replace("body.model.layer.", "body.layer."): v
+                    for k, v in cleaned.items()
+                }
         model.load_state_dict(cleaned)
     return model
 
