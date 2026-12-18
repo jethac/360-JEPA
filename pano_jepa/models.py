@@ -64,43 +64,113 @@ def encoder(config, checkpoint=None):
     return model
 
 
+def _clean_backbone_key(state_dict):
+    return {
+        k.replace("module.", "").replace("backbone.", ""): v
+        for k, v in state_dict.items()
+    }
+
+
 def rectangular_coords(block, args, kwargs):
     kwargs.update(T=1, H_patches=16, W_patches=32, mode="img")
     return args, kwargs
 
 
-def predictor(config):
-    from app.vjepa_2_1.models.predictor import vit_predictor
-    from src.hub.backbones import _clean_backbone_key
+def _build_predictor(
+    embed_dim=1024,
+    teacher_embed_dim=1024,
+    predictor_embed_dim=384,
+    depth=12,
+    num_heads=12,
+    num_mask_tokens=8,
+):
+    use_external = (
+        embed_dim == 1024
+        and teacher_embed_dim == 1024
+        and predictor_embed_dim == 384
+        and depth == 12
+        and num_heads == 12
+        and num_mask_tokens == 8
+    )
+    if use_external:
+        try:
+            from app.vjepa_2_1.models.predictor import vit_predictor
 
-    net = vit_predictor(
+            net = vit_predictor(
+                img_size=(256, 512),
+                patch_size=16,
+                num_frames=1,
+                tubelet_size=1,
+                embed_dim=embed_dim,
+                teacher_embed_dim=teacher_embed_dim,
+                predictor_embed_dim=predictor_embed_dim,
+                depth=depth,
+                num_heads=num_heads,
+                num_mask_tokens=num_mask_tokens,
+                use_mask_tokens=True,
+                use_rope=True,
+                uniform_power=False,
+                use_sdpa=True,
+                use_silu=False,
+                wide_silu=True,
+                n_output_distillation=1,
+                return_all_tokens=True,
+                img_temporal_dim_size=1,
+            )
+            for block in net.predictor_blocks:
+                block.register_forward_pre_hook(rectangular_coords, with_kwargs=True)
+            return net
+        except ImportError:
+            pass
+
+    from pano_jepa.predictor import VitPredictor
+
+    return VitPredictor(
         img_size=(256, 512),
         patch_size=16,
         num_frames=1,
         tubelet_size=1,
-        embed_dim=1024,
-        teacher_embed_dim=1024,
-        predictor_embed_dim=384,
-        depth=12,
-        num_heads=12,
-        num_mask_tokens=8,
+        embed_dim=embed_dim,
+        teacher_embed_dim=teacher_embed_dim,
+        predictor_embed_dim=predictor_embed_dim,
+        depth=depth,
+        num_heads=num_heads,
+        num_mask_tokens=num_mask_tokens,
         use_mask_tokens=True,
         use_rope=True,
-        uniform_power=False,
         use_sdpa=True,
-        use_silu=False,
-        wide_silu=True,
         n_output_distillation=1,
         return_all_tokens=True,
         img_temporal_dim_size=1,
     )
-    state = _clean_backbone_key(weights(config["vjepa"])["predictor"])
-    for name, tensor in net.state_dict().items():
-        if state[name].shape != tensor.shape:
-            if not name.startswith(("predictor_proj.", "predictor_proj_context.")):
-                raise ValueError(f"Incompatible predictor tensor {name}")
-            state[name] = tensor
-    net.load_state_dict(state)
-    for block in net.predictor_blocks:
-        block.register_forward_pre_hook(rectangular_coords, with_kwargs=True)
+
+
+def predictor(config):
+    embed_dim = config.get("student_embed_dim", config.get("embed_dim", 1024))
+    teacher_embed_dim = config.get("teacher_embed_dim", config.get("teacher_width", embed_dim))
+    predictor_embed_dim = config.get("predictor_embed_dim", 384)
+    depth = config.get("predictor_depth", 12)
+    num_heads = config.get("predictor_heads", 12)
+    num_mask_tokens = config.get("num_mask_tokens", 8)
+
+    net = _build_predictor(
+        embed_dim=embed_dim,
+        teacher_embed_dim=teacher_embed_dim,
+        predictor_embed_dim=predictor_embed_dim,
+        depth=depth,
+        num_heads=num_heads,
+        num_mask_tokens=num_mask_tokens,
+    )
+    ckpt_path = config.get("vjepa")
+    if ckpt_path:
+        raw = weights(ckpt_path)
+        state = _clean_backbone_key(raw["predictor"] if "predictor" in raw else raw)
+        for name, tensor in net.state_dict().items():
+            if name not in state or state[name].shape != tensor.shape:
+                if not name.startswith(
+                    ("predictor_embed.", "predictor_proj.", "predictor_proj_context.")
+                ):
+                    raise ValueError(f"Incompatible predictor tensor {name}")
+                state[name] = tensor
+        net.load_state_dict(state, strict=False)
     return net
