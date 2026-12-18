@@ -39,12 +39,34 @@ class Dino(nn.Module):
 
 
 def weights(path):
-    return torch.load(Path(path), map_location="cpu", weights_only=True, mmap=True)
+    p = Path(path)
+    if p.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        return load_file(str(p), device="cpu")
+    return torch.load(p, map_location="cpu", weights_only=True, mmap=True)
+
+
+def save_weights(path, state):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".partial")
+    if p.suffix == ".safetensors":
+        from safetensors.torch import save_file
+
+        tensors = {k: v.detach().cpu().contiguous() for k, v in state.items()}
+        save_file(tensors, str(tmp))
+    else:
+        torch.save(state, tmp)
+    tmp.replace(p)
 
 
 def encoder(config, checkpoint=None):
+    ckpt_path = Path(checkpoint) if checkpoint is not None else None
     if config["backbone"] == "dinov3":
-        model = Dino(None if checkpoint else config["dino_dir"])
+        if ckpt_path is not None and ckpt_path.is_dir():
+            return Dino(ckpt_path)
+        model = Dino(None if checkpoint else config.get("dino_dir"))
     elif config["backbone"] == "vjepa":
         from src.hub.backbones import _clean_backbone_key, vjepa2_1_vit_large_384
 
@@ -58,9 +80,16 @@ def encoder(config, checkpoint=None):
         raise ValueError("Expected dinov3 or vjepa")
     if checkpoint:
         state = weights(checkpoint)
-        model.load_state_dict(
-            {k.replace("body.model.layer.", "body.layer."): v for k, v in state.items()}
-        )
+        cleaned = {
+            k.replace("body.model.layer.", "body.layer."): v for k, v in state.items()
+        }
+        if (
+            config["backbone"] == "dinov3"
+            and any(k.startswith("embeddings.") for k in cleaned)
+            and not any(k.startswith("body.") for k in cleaned)
+        ):
+            cleaned = {f"body.{k}": v for k, v in cleaned.items()}
+        model.load_state_dict(cleaned)
     return model
 
 

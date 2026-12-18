@@ -5,7 +5,7 @@ import torch
 import yaml
 
 from pano_jepa.data import normalize, read_erp
-from pano_jepa.models import encoder
+from pano_jepa.models import encoder, save_weights
 
 
 @torch.inference_mode()
@@ -28,7 +28,10 @@ def main():
     if not torch.isfinite(grid).all():
         raise ValueError("Non-finite features")
     args.output.parent.mkdir(exist_ok=True, parents=True)
-    torch.save(grid, args.output)
+    if args.output.suffix == ".safetensors":
+        save_weights(args.output, {"features": grid})
+    else:
+        torch.save(grid, args.output)
     print(args.output, tuple(grid.shape))
 
 

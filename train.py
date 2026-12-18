@@ -27,13 +27,17 @@ def options():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--save-format",
+        choices=("both", "pt", "safetensors"),
+        default="both",
+        help="Checkpoint format for the final exported encoder.",
+    )
     return parser.parse_args()
 
 
 def save(path, state):
-    tmp = path.with_suffix(".partial")
-    torch.save(state, tmp)
-    tmp.replace(path)
+    models.save_weights(path, state)
 
 
 def report(path, obj):
@@ -88,7 +92,7 @@ def main():
         "world": world,
         "order": order,
     }
-    if (out / "encoder.pt").exists():
+    if (out / "encoder.pt").exists() or (out / "encoder.safetensors").exists():
         raise FileExistsError("Completed run. Choose a new output directory.")
     student = models.encoder(cfg).cuda().train()
     teacher = copy.deepcopy(student).requires_grad_(False).eval()
@@ -290,7 +294,10 @@ def main():
         if step % 625 == 0 or step == steps:
             if rank == 0:
                 if step == steps:
-                    save(folder / "encoder.pt", student.state_dict())
+                    if args.save_format in ("both", "pt"):
+                        save(folder / "encoder.pt", student.state_dict())
+                    if args.save_format in ("both", "safetensors"):
+                        save(folder / "encoder.safetensors", student.state_dict())
                 else:
                     rng = list(rgen.get_state())
                     rng[1] = torch.from_numpy(rng[1].astype(np.int64))

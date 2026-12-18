@@ -7,3 +7,4 @@ Pillow>=10
 PyYAML>=6
 timm>=0.9
 einops>=0.7
+safetensors>=0.4.0
