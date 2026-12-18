@@ -73,7 +73,12 @@ class Dino(nn.Module):
             1, ids[..., None].expand(-1, -1, tokens.size(-1))
         )
         hidden = torch.cat((tokens[:, : self.prefix], patches), dim=1)
-        rope = tuple(v[ids].unsqueeze(1) for v in self.body.rope_embeddings(x))
+        rope_fn = (
+            self.body.rotary_emb
+            if hasattr(self.body, "rotary_emb")
+            else self.body.rope_embeddings
+        )
+        rope = tuple(v[ids].unsqueeze(1) for v in rope_fn(x))
         layers = (
             self.body.layer
             if hasattr(self.body, "layer")
